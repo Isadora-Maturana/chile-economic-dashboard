@@ -1,0 +1,73 @@
+name: Refresh Chile data
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 08:00 Chicago is 13:00 UTC in summer and 14:00 UTC in winter.
+    # The gate below permits only the matching slot.
+    - cron: '0 13 * * *'
+    - cron: '0 14 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chile-data-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select the Chicago morning slot
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          # Use the scheduled UTC slot, rather than current hour, so delayed starts
+          # still run the intended job. Today's Chicago offset accounts for DST.
+          local = datetime.now(ZoneInfo('America/Chicago'))
+          expected_utc = 8 - int(local.utcoffset().total_seconds() / 3600)
+          selected = os.getenv('EVENT_NAME') == 'workflow_dispatch' or (
+              os.getenv('EVENT_SCHEDULE') == f'0 {expected_utc} * * *')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'run={str(selected).lower()}\n')
+          PY
+      - name: Install data dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: pip install 'requests>=2.32,<3' 'tzdata>=2025.1'
+      - name: Fetch official observations
+        if: steps.gate.outputs.run == 'true'
+        env:
+          BCCH_API_TOKEN: ${{ secrets.BCCH_API_TOKEN }}
+        run: python data_pipeline.py
+      - name: Publish the data snapshot
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/latest.json data/observations.csv
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update official Chile economic data'
+            git push
+          fi
+      - name: Flag incomplete refresh
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          snapshot = json.loads(Path('data/latest.json').read_text())
+          if not snapshot['all_ok']:
+              raise SystemExit('Some series failed. Last good values were retained. Check the dashboard status.')
+          PY
